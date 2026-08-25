@@ -1,4 +1,10 @@
-import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+} from '@nestjs/common';
 import type Anthropic from '@anthropic-ai/sdk';
 import { PrismaService } from '../prisma/prisma.service';
 import { AgentLoopService } from '../agent/agent-loop.service';
@@ -40,8 +46,14 @@ export class ConversationsService implements OnModuleInit {
     return this.persistStepResult(conversation.id, result);
   }
 
-  getById(id: string) {
-    return this.prisma.conversation.findUniqueOrThrow({ where: { id } });
+  async getById(id: string) {
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id },
+    });
+    if (!conversation) {
+      throw new NotFoundException(`Conversation ${id} not found`);
+    }
+    return conversation;
   }
 
   private async persistStepResult(
