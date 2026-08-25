@@ -1,0 +1,36 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Conversation {
+  id              String   @id @default(cuid())
+  status          String   @default("ACTIVE") // ACTIVE | AWAITING_APPROVAL | COMPLETED | FAILED | MAX_TURNS_EXCEEDED
+  messagesJson    String   @default("[]") // serialized Anthropic MessageParam[]
+  pendingTurnJson String? // serialized partial turn while AWAITING_APPROVAL
+  finalText       String? // assistant's final response once COMPLETED
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  approvals PendingApproval[]
+}
+
+model PendingApproval {
+  id             String    @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id])
+  toolUseId      String // Anthropic tool_use block id, needed to build the tool_result on resume
+  toolName       String
+  toolInputJson  String // serialized tool call arguments, shown to the human reviewer
+  status         String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  resultJson     String? // mock Ads API response, once approved+executed
+  createdAt      DateTime  @default(now())
+  resolvedAt     DateTime?
+
+  @@index([conversationId])
+  @@index([status])
+}
