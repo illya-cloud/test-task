@@ -4,11 +4,15 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ResumeQueueService } from '../queue/resume-queue.service';
 import { ApprovalStatus, canTransition } from './approval-state-machine';
 
 @Injectable()
 export class ApprovalsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly queue: ResumeQueueService,
+  ) {}
 
   listPending() {
     return this.prisma.pendingApproval.findMany({
@@ -49,7 +53,17 @@ export class ApprovalsService {
       );
     }
 
-    return this.prisma.pendingApproval.findUniqueOrThrow({ where: { id } });
+    const approval = await this.prisma.pendingApproval.findUniqueOrThrow({
+      where: { id },
+    });
+
+    this.queue.publish({
+      approvalId: approval.id,
+      conversationId: approval.conversationId,
+      decision: target === 'APPROVED' ? 'APPROVED' : 'REJECTED',
+    });
+
+    return approval;
   }
 
   async approve(id: string) {

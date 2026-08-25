@@ -7,11 +7,21 @@ import { findTool, toAnthropicTools } from './tools';
 
 export const MAX_TURNS = Number(process.env.MAX_TURNS ?? 20);
 
-export interface AgentLoopResult {
-  status: 'completed' | 'max_turns_exceeded';
-  messages: Anthropic.MessageParam[];
-  finalText?: string;
-}
+export type AgentLoopStepResult =
+  | {
+      status: 'completed';
+      messages: Anthropic.MessageParam[];
+      finalText: string;
+    }
+  | { status: 'max_turns_exceeded'; messages: Anthropic.MessageParam[] }
+  | {
+      status: 'awaiting_approval';
+      messages: Anthropic.MessageParam[];
+      pendingToolUseId: string;
+      pendingToolName: string;
+      pendingToolInput: unknown;
+      resolvedResults: Anthropic.ToolResultBlockParam[];
+    };
 
 @Injectable()
 export class AgentLoopService {
@@ -20,11 +30,24 @@ export class AgentLoopService {
     @Inject(ADS_API_CLIENT) private readonly ads: AdsApiClient,
   ) {}
 
-  async run(userMessage: string): Promise<AgentLoopResult> {
+  start(userMessage: string): Promise<AgentLoopStepResult> {
     const messages: Anthropic.MessageParam[] = [
       { role: 'user', content: userMessage },
     ];
+    return this.driveLoop(messages);
+  }
 
+  resume(
+    messages: Anthropic.MessageParam[],
+    resolvedResults: Anthropic.ToolResultBlockParam[],
+  ): Promise<AgentLoopStepResult> {
+    messages.push({ role: 'user', content: resolvedResults });
+    return this.driveLoop(messages);
+  }
+
+  private async driveLoop(
+    messages: Anthropic.MessageParam[],
+  ): Promise<AgentLoopStepResult> {
     for (let turn = 0; turn < MAX_TURNS; turn++) {
       const response = await this.claude.createMessage({
         tools: toAnthropicTools(),
@@ -47,12 +70,42 @@ export class AgentLoopService {
         (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use',
       );
 
-      const toolResults: Anthropic.ToolResultBlockParam[] = [];
+      const resolvedResults: Anthropic.ToolResultBlockParam[] = [];
+      const gatedBlocks: Anthropic.ToolUseBlock[] = [];
+
       for (const block of toolUseBlocks) {
-        toolResults.push(await this.executeUngatedTool(block));
+        const tool = findTool(block.name);
+        if (tool?.requiresApproval) {
+          gatedBlocks.push(block);
+        } else {
+          resolvedResults.push(await this.executeUngatedTool(block));
+        }
       }
 
-      messages.push({ role: 'user', content: toolResults });
+      if (gatedBlocks.length === 0) {
+        messages.push({ role: 'user', content: resolvedResults });
+        continue;
+      }
+
+      const [pending, ...blocked] = gatedBlocks;
+      for (const extra of blocked) {
+        resolvedResults.push({
+          type: 'tool_result',
+          tool_use_id: extra.id,
+          is_error: true,
+          content:
+            'Blocked: another high-impact action in this turn is already pending approval.',
+        });
+      }
+
+      return {
+        status: 'awaiting_approval',
+        messages,
+        pendingToolUseId: pending.id,
+        pendingToolName: pending.name,
+        pendingToolInput: pending.input,
+        resolvedResults,
+      };
     }
 
     return { status: 'max_turns_exceeded', messages };
@@ -69,12 +122,6 @@ export class AgentLoopService {
         is_error: true,
         content: `Unknown tool "${block.name}"`,
       };
-    }
-
-    if (tool.requiresApproval) {
-      throw new Error(
-        `Gated tool "${block.name}" was called, but the approval gate is not wired into the loop yet.`,
-      );
     }
 
     const input = block.input as { campaignId: string };

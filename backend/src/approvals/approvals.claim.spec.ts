@@ -1,10 +1,12 @@
 import { ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ResumeQueueService } from '../queue/resume-queue.service';
 import { ApprovalsService } from './approvals.service';
 
 function createFakePrisma(): PrismaService {
   const record = {
     id: 'appr_1',
+    conversationId: 'conv_1',
     status: 'PENDING' as string,
     resolvedAt: null as Date | null,
   };
@@ -41,6 +43,14 @@ function createFakePrisma(): PrismaService {
   return fake as unknown as PrismaService;
 }
 
+function fakeQueue() {
+  const publish = jest.fn();
+  const queue: ResumeQueueService = {
+    publish,
+  } as unknown as ResumeQueueService;
+  return { queue, publish };
+}
+
 function isRejected(
   r: PromiseSettledResult<unknown>,
 ): r is PromiseRejectedResult {
@@ -49,7 +59,7 @@ function isRejected(
 
 describe('ApprovalsService — atomic claim under concurrency', () => {
   it('lets exactly one of two concurrent approve calls succeed', async () => {
-    const service = new ApprovalsService(createFakePrisma());
+    const service = new ApprovalsService(createFakePrisma(), fakeQueue().queue);
 
     const results = await Promise.allSettled([
       service.approve('appr_1'),
@@ -65,7 +75,7 @@ describe('ApprovalsService — atomic claim under concurrency', () => {
   });
 
   it('lets approve win and reject lose when they race on the same approval', async () => {
-    const service = new ApprovalsService(createFakePrisma());
+    const service = new ApprovalsService(createFakePrisma(), fakeQueue().queue);
 
     const [approveResult, rejectResult] = await Promise.allSettled([
       service.approve('appr_1'),
@@ -78,8 +88,25 @@ describe('ApprovalsService — atomic claim under concurrency', () => {
   });
 
   it('rejects a claim on an approval that no longer exists', async () => {
-    const service = new ApprovalsService(createFakePrisma());
+    const service = new ApprovalsService(createFakePrisma(), fakeQueue().queue);
 
     await expect(service.approve('does-not-exist')).rejects.toThrow();
+  });
+
+  it('publishes exactly one resume job for the winning claim', async () => {
+    const { queue, publish } = fakeQueue();
+    const service = new ApprovalsService(createFakePrisma(), queue);
+
+    await Promise.allSettled([
+      service.approve('appr_1'),
+      service.approve('appr_1'),
+    ]);
+
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith({
+      approvalId: 'appr_1',
+      conversationId: 'conv_1',
+      decision: 'APPROVED',
+    });
   });
 });
